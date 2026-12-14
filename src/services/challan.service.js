@@ -8,8 +8,47 @@ import { ChallanAuditLog } from '../models/challanAuditLog.model.js';
 import { Vendor } from '../models/vendor.model.js';
 import { Project } from '../models/project.model.js';
 import { Store } from '../models/store.model.js';
+import { User } from '../models/user.model.js';
 import * as vendorService from './vendor.service.js';
 import * as profileService from './profile.service.js';
+import { extractIdStrings, pickAllowedFields, escapeRegex, safeString, safeSortField } from '../utils/security.util.js';
+
+const assertUserCanManageStoreAndTools = (user, storeId, tools = []) => {
+    if (!user || !user._id) return;
+    if (user.role === 'Admin') return;
+    if (user.role === 'Vendor') {
+        const err = new Error('Access denied: Vendors cannot create or modify challans.');
+        err.statusCode = 403;
+        throw err;
+    }
+    const allowedStoreIds = extractIdStrings(user.stores || []);
+    const allowedProjIds = extractIdStrings(user.projects || []);
+    if (allowedStoreIds.length === 0 && allowedProjIds.length === 0) {
+        const err = new Error('Access denied: No stores or projects assigned to your account.');
+        err.statusCode = 403;
+        throw err;
+    }
+    if (storeId && allowedStoreIds.length > 0 && !allowedStoreIds.includes(String(storeId))) {
+        const err = new Error('Access denied: You are not assigned to the selected store.');
+        err.statusCode = 403;
+        throw err;
+    }
+    for (const tool of tools) {
+        const toolStore = String(tool.currentSite?._id || tool.currentSite || tool.store?._id || tool.store || '');
+        const toolProj = String(tool.project?._id || tool.project || '');
+        const hasStore = allowedStoreIds.length > 0 && toolStore && allowedStoreIds.includes(toolStore);
+        const hasProj = allowedProjIds.length > 0 && toolProj && allowedProjIds.includes(toolProj);
+        if (!hasStore && !hasProj) {
+            const err = new Error(`Access denied: Tool ${tool.toolId || tool._id} does not belong to your assigned stores or projects.`);
+            err.statusCode = 403;
+            throw err;
+        }
+    }
+};
+
+const clearDashboardCache = () => {
+    import('./dashboard.service.js').then((m) => m.invalidateDashboardCache?.()).catch(() => {});
+};
 
 /**
  * [SHARED] & [APP] Challan Service
@@ -160,7 +199,8 @@ export const createStoreTransferChallan = async (data, user = {}, session = null
     const createdBy = {
         _id: user._id || null,
         name: user.name || user.username || 'System User',
-        email: user.email || 'system@landt.com'
+        email: user.email || 'system@landt.com',
+        role: user.role || ''
     };
 
     const projId = (project?._id || project?.id || project);
@@ -242,6 +282,7 @@ export const createStoreTransferChallan = async (data, user = {}, session = null
     });
     await auditLog.save(saveOptions);
 
+    clearDashboardCache();
     return challan;
 };
 
@@ -448,6 +489,7 @@ export const createDeliveryChallan = async (data, user = {}) => {
 
     const toolIds = items.map(i => i.tool);
     const toolsToCheck = await Tool.find({ _id: { $in: toolIds } });
+    assertUserCanManageStoreAndTools(user, storeId, toolsToCheck);
 
     // Ensure all tools are printed before allowing DC creation
     const unprintedTools = toolsToCheck.filter(t => !t.isPrinted);
@@ -525,7 +567,8 @@ export const createDeliveryChallan = async (data, user = {}) => {
         const createdBy = {
             _id: user._id || null,
             name: user.name || user.username || 'System User',
-            email: user.email || 'system@landt.com'
+            email: user.email || 'system@landt.com',
+            role: user.role || ''
         };
 
         let projectSnapshot = null;
@@ -628,6 +671,8 @@ export const createDeliveryChallan = async (data, user = {}) => {
             to: siteCode ? `Site: ${siteCode} (${vendorSnapshot.name})` : vendorSnapshot.name,
             referenceNumber: challanNumber,
             date: new Date(),
+            userId: createdBy._id,
+            userEmail: createdBy.email,
             user: createdBy.name,
             remarks: remarks || (sourceDc ? `Transferred from ${sourceDc.challanNumber} to ${challanNumber}` : `Dispatched via ${challanNumber}`)
         }));
@@ -669,6 +714,7 @@ export const createDeliveryChallan = async (data, user = {}) => {
             await vendorService.updateVendorMetrics(vendorDoc._id, { dcDelta: 1 }, session);
         }
 
+        clearDashboardCache();
         return challan;
     });
 };
@@ -731,6 +777,7 @@ export const createScrapDeliveryChallan = async (data, user = {}) => {
 
     const toolIds = items.map(i => i.tool);
     const toolsToCheck = await Tool.find({ _id: { $in: toolIds } });
+    assertUserCanManageStoreAndTools(user, storeId, toolsToCheck);
 
     const alreadyDisposed = toolsToCheck.filter(t => t.isDisposed);
     if (alreadyDisposed.length > 0) {
@@ -761,7 +808,8 @@ export const createScrapDeliveryChallan = async (data, user = {}) => {
         const createdBy = {
             _id: user._id || null,
             name: user.name || user.username || 'System User',
-            email: user.email || 'system@landt.com'
+            email: user.email || 'system@landt.com',
+            role: user.role || ''
         };
 
         let projectSnapshot = null;
@@ -875,6 +923,8 @@ export const createScrapDeliveryChallan = async (data, user = {}) => {
             to: `Scrap Dealer: ${scrapDealerSnapshot.name}`,
             referenceNumber: challanNumber,
             date: new Date(),
+            userId: createdBy._id,
+            userEmail: createdBy.email,
             user: createdBy.name,
             remarks: remarks || `Scrapped and dispatched via ${challanNumber}`
         }));
@@ -895,6 +945,7 @@ export const createScrapDeliveryChallan = async (data, user = {}) => {
         // Update profile metrics
         await profileService.updateProfileMetrics(scrapDealer._id, { dcDelta: 1, scrapDelta: items.length }, session);
 
+        clearDashboardCache();
         return challan;
     });
 };
@@ -918,6 +969,22 @@ export const createReturnChallan = async (data, user = {}) => {
     const referenceDc = await Challan.findById(referenceDcId);
     if (!referenceDc) {
         throw new Error('Reference Delivery Challan not found');
+    }
+
+    const refStoreId = referenceDc.store?._id || referenceDc.store || referenceDc.sourceStore?._id || referenceDc.sourceStore || null;
+    assertUserCanManageStoreAndTools(user, refStoreId, []);
+    if (user && user._id && user.role !== 'Admin') {
+        const allowedStoreIds = extractIdStrings(user.stores || []);
+        const allowedProjIds = extractIdStrings(user.projects || []);
+        const refProjId = String(referenceDc.project?._id || referenceDc.project || '');
+        const matchesStore = refStoreId && allowedStoreIds.includes(String(refStoreId));
+        const matchesProj = refProjId && allowedProjIds.includes(refProjId);
+        const matchesCreator = referenceDc.createdBy?._id && String(referenceDc.createdBy._id) === String(user._id);
+        if (!matchesStore && !matchesProj && !matchesCreator) {
+            const err = new Error('Access denied: You do not have access to this Delivery Challan.');
+            err.statusCode = 403;
+            throw err;
+        }
     }
 
     if (!['Active', 'Pending'].includes(referenceDc.status)) {
@@ -958,7 +1025,8 @@ export const createReturnChallan = async (data, user = {}) => {
         const createdBy = {
             _id: user._id || null,
             name: user.name || user.username || 'System User',
-            email: user.email || 'system@landt.com'
+            email: user.email || 'system@landt.com',
+            role: user.role || ''
         };
 
         const returnedItems = items.filter(i => i.returnStatus === 'Returned');
@@ -1142,6 +1210,8 @@ export const createReturnChallan = async (data, user = {}) => {
                     to: 'Store',
                     referenceNumber: challanNumber,
                     date: new Date(),
+                    userId: createdBy._id,
+                    userEmail: createdBy.email,
                     user: createdBy.name,
                     remarks: item.remarks || `Returned via ${challanNumber}`
                 };
@@ -1194,6 +1264,8 @@ export const createReturnChallan = async (data, user = {}) => {
                     to: 'Missing',
                     referenceNumber: challanNumber,
                     date: new Date(),
+                    userId: createdBy._id,
+                    userEmail: createdBy.email,
                     user: createdBy.name,
                     remarks: item.remarks || `Flagged as missing on return ${challanNumber}`
                 };
@@ -1214,6 +1286,8 @@ export const createReturnChallan = async (data, user = {}) => {
                     dcNumber: referenceDc.challanNumber,
                     rcNumber: challanNumber,
                     missingDate: new Date(),
+                    reportedById: createdBy._id,
+                    reportedByEmail: createdBy.email,
                     reportedBy: createdBy.name,
                     remarks: item.remarks || 'Tool not returned against Delivery Challan',
                     status: 'Missing'
@@ -1243,6 +1317,7 @@ export const createReturnChallan = async (data, user = {}) => {
             missingDelta: missingItems.length
         }, session);
 
+        clearDashboardCache();
         return challan;
     });
 };
@@ -1487,11 +1562,41 @@ export const getChallans = async (params = {}) => {
         challanType = 'All',
         startDate,
         endDate,
+        createdByUserId,
+        createdByEmail,
         sortBy = 'createdAt',
         sortOrder = 'desc'
     } = params;
 
     const conditions = [];
+
+    if (createdByUserId !== undefined || createdByEmail !== undefined) {
+        const creatorClauses = [];
+        if (createdByUserId && mongoose.Types.ObjectId.isValid(String(createdByUserId))) {
+            creatorClauses.push({ 'createdBy._id': new mongoose.Types.ObjectId(String(createdByUserId)) });
+        }
+        if (createdByUserId) {
+            creatorClauses.push({ 'createdBy._id': String(createdByUserId) });
+        }
+        const normalizedEmail = String(createdByEmail || '').toLowerCase().trim();
+        if (normalizedEmail && normalizedEmail !== 'system@landt.com' && normalizedEmail !== 'admin@landt.com') {
+            const escapedEmail = normalizedEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const emailRegex = new RegExp(`^${escapedEmail}$`, 'i');
+            creatorClauses.push({
+                'createdBy._id': null,
+                'createdBy.email': emailRegex
+            });
+            creatorClauses.push({
+                'createdBy._id': { $exists: false },
+                'createdBy.email': emailRegex
+            });
+        }
+        if (creatorClauses.length > 0) {
+            conditions.push({ $or: creatorClauses });
+        } else {
+            conditions.push({ _id: null });
+        }
+    }
 
     if (search && String(search).trim()) {
         const escapedSearch = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1512,38 +1617,42 @@ export const getChallans = async (params = {}) => {
         });
     }
 
-    if (vendor && vendor !== 'All') {
-        if (mongoose.Types.ObjectId.isValid(vendor)) {
-            const objId = new mongoose.Types.ObjectId(vendor);
+    const safeVendor = safeString(vendor, 'All');
+    if (safeVendor && safeVendor !== 'All') {
+        if (mongoose.Types.ObjectId.isValid(safeVendor)) {
+            const objId = new mongoose.Types.ObjectId(safeVendor);
             conditions.push({
                 $or: [
-                    { 'vendor._id': vendor },
+                    { 'vendor._id': safeVendor },
                     { 'vendor._id': objId },
-                    { 'vendor.name': vendor },
-                    { 'vendor.vendorCode': vendor }
+                    { 'vendor.name': safeVendor },
+                    { 'vendor.vendorCode': safeVendor }
                 ]
             });
         } else {
+            const escapedVendor = escapeRegex(safeVendor);
             conditions.push({
                 $or: [
-                    { 'vendor._id': vendor },
-                    { 'vendor.name': { $regex: vendor, $options: 'i' } },
-                    { 'vendor.vendorCode': { $regex: vendor, $options: 'i' } }
+                    { 'vendor._id': safeVendor },
+                    { 'vendor.name': { $regex: escapedVendor, $options: 'i' } },
+                    { 'vendor.vendorCode': { $regex: escapedVendor, $options: 'i' } }
                 ]
             });
         }
     }
 
-    if (status && status !== 'All') {
-        if (status === 'Returned' || status === 'Completed') {
+    const safeStatus = safeString(status, 'All');
+    if (safeStatus && safeStatus !== 'All') {
+        if (safeStatus === 'Returned' || safeStatus === 'Completed') {
             conditions.push({ status: { $in: ['Returned', 'Completed'] } });
         } else {
-            conditions.push({ status });
+            conditions.push({ status: safeStatus });
         }
     }
 
-    if (challanType && challanType !== 'All') {
-        if (['scrap', 'scrapdc', 'sdc'].includes(String(challanType).toLowerCase())) {
+    const safeChallanType = safeString(challanType, 'All');
+    if (safeChallanType && safeChallanType !== 'All') {
+        if (['scrap', 'scrapdc', 'sdc'].includes(safeChallanType.toLowerCase())) {
             conditions.push({
                 $or: [
                     { isScrapDC: true },
@@ -1551,13 +1660,13 @@ export const getChallans = async (params = {}) => {
                     { challanNumber: { $regex: '^SDC-', $options: 'i' } }
                 ]
             });
-        } else if (challanType === 'Delivery') {
+        } else if (safeChallanType === 'Delivery') {
             conditions.push({
                 challanType: 'Delivery',
                 isScrapDC: { $ne: true }
             });
         } else {
-            conditions.push({ challanType });
+            conditions.push({ challanType: safeChallanType });
         }
     }
 
@@ -1574,33 +1683,90 @@ export const getChallans = async (params = {}) => {
 
     const query = conditions.length > 0 ? { $and: conditions } : {};
 
-    const sort = {};
-    if (sortBy) {
-        sort[sortBy] = sortOrder === 'asc' ? 1 : -1;
-    }
+    const validSort = safeSortField(sortBy, ['createdAt', 'challanDate', 'challanNumber', 'status', 'challanType', 'toolCount'], 'createdAt');
+    const sort = { [validSort]: sortOrder === 'asc' ? 1 : -1 };
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 20));
+    const skip = (pageNum - 1) * limitNum;
     const [data, total] = await Promise.all([
         Challan.find(query)
             .sort(sort)
             .skip(skip)
-            .limit(Number(limit))
+            .limit(limitNum)
             .lean(),
         Challan.countDocuments(query)
     ]);
 
-    const normalizedData = data.map(c => ({
-        ...c,
-        status: (c.status === 'Returned' ? 'Completed' : c.status)
-    }));
+    // Resolve creator role/name from User collection when missing on historical challans
+    const creatorIds = [];
+    const creatorEmails = [];
+    for (const c of data) {
+        if (!c.createdBy?.role) {
+            if (c.createdBy?._id && mongoose.Types.ObjectId.isValid(String(c.createdBy._id))) {
+                creatorIds.push(new mongoose.Types.ObjectId(String(c.createdBy._id)));
+            }
+            const em = String(c.createdBy?.email || '').toLowerCase().trim();
+            if (em && em !== 'system@landt.com' && em !== 'admin@landt.com') {
+                creatorEmails.push(em);
+            }
+        }
+    }
+
+    const userByIdMap = new Map();
+    const userByEmailMap = new Map();
+    if (creatorIds.length > 0 || creatorEmails.length > 0) {
+        const userOr = [];
+        if (creatorIds.length > 0) userOr.push({ _id: { $in: creatorIds } });
+        if (creatorEmails.length > 0) userOr.push({ email: { $in: creatorEmails } });
+        const matchedUsers = await User.find({ $or: userOr }).select('_id role name email').lean();
+        for (const u of matchedUsers) {
+            userByIdMap.set(String(u._id), u);
+            if (u.email) userByEmailMap.set(String(u.email).toLowerCase().trim(), u);
+        }
+    }
+
+    const normalizedData = data.map(c => {
+        const rawCreator = c.createdBy || {};
+        const matchedUser =
+            (rawCreator._id && userByIdMap.get(String(rawCreator._id))) ||
+            (rawCreator.email && userByEmailMap.get(String(rawCreator.email).toLowerCase().trim())) ||
+            null;
+        const resolvedName = rawCreator.name || matchedUser?.name || 'L&T Admin';
+        const fallbackRole =
+            String(rawCreator.email || '').toLowerCase().trim() === 'admin@landt.com' ||
+            resolvedName.toLowerCase().includes('admin')
+                ? 'Admin'
+                : 'User';
+        const resolvedRole = rawCreator.role || matchedUser?.role || fallbackRole;
+
+        return {
+            ...c,
+            status: (c.status === 'Returned' ? 'Completed' : c.status),
+            createdBy: {
+                ...rawCreator,
+                name: resolvedName,
+                role: resolvedRole
+            }
+        };
+    });
 
     return {
         data: normalizedData,
         total,
-        page: Number(page),
-        limit: Number(limit),
-        totalPages: Math.ceil(total / Number(limit))
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum)
     };
+};
+
+/**
+ * Lookup Challan by challanNumber
+ */
+export const getChallanByNumber = async (challanNumber) => {
+    const cleanRef = String(challanNumber || '').trim();
+    if (!cleanRef) return null;
+    return await Challan.findOne({ challanNumber: cleanRef }).lean();
 };
 
 /**
@@ -1643,10 +1809,19 @@ export const updateDeliveryChallan = async (id, data, user = {}) => {
     if (data.deliveryDate) challan.deliveryDate = new Date(data.deliveryDate);
     if (data.remarks !== undefined) challan.remarks = data.remarks;
     if (data.notes !== undefined) challan.notes = data.notes;
-    if (data.vendor) {
+    if (data.vendor && typeof data.vendor === 'object') {
+        const safeVendorPatch = pickAllowedFields(data.vendor, [
+            'name',
+            'vendorCode',
+            'contactPerson',
+            'contactPhone',
+            'contactEmail',
+            'address',
+            'gstNumber'
+        ]);
         challan.vendor = {
-            ...challan.vendor,
-            ...data.vendor
+            ...(challan.vendor?.toObject ? challan.vendor.toObject() : challan.vendor),
+            ...safeVendorPatch
         };
     }
 
@@ -1656,7 +1831,8 @@ export const updateDeliveryChallan = async (id, data, user = {}) => {
     const createdBy = {
         _id: user._id || null,
         name: user.name || user.username || 'System User',
-        email: user.email || 'system@landt.com'
+        email: user.email || 'system@landt.com',
+        role: user.role || ''
     };
     await ChallanAuditLog.create({
         user: createdBy,
@@ -1675,13 +1851,15 @@ export const logPdfDownload = async (referenceNumber, user = {}, details = 'Down
     const createdBy = {
         _id: user._id || null,
         name: user.name || user.username || 'System User',
-        email: user.email || 'system@landt.com'
+        email: user.email || 'system@landt.com',
+        role: user.role || ''
     };
+    const safeDetails = String(details || 'Downloaded Challan PDF').slice(0, 200);
     return await ChallanAuditLog.create({
         user: createdBy,
         action: 'PDF Download',
-        referenceNumber,
-        details
+        referenceNumber: String(referenceNumber || '').trim().slice(0, 100),
+        details: safeDetails
     });
 };
 
@@ -1735,7 +1913,8 @@ export const cancelDeliveryChallan = async (id, reason = '', user = {}) => {
         const createdBy = {
             _id: user._id || null,
             name: user.name || user.username || 'System User',
-            email: user.email || 'system@landt.com'
+            email: user.email || 'system@landt.com',
+            role: user.role || ''
         };
 
         const cancelLogs = (challan.items || []).map(item => ({
@@ -1747,6 +1926,8 @@ export const cancelDeliveryChallan = async (id, reason = '', user = {}) => {
             to: 'Store',
             referenceNumber: challan.challanNumber,
             date: new Date(),
+            userId: createdBy._id,
+            userEmail: createdBy.email,
             user: createdBy.name,
             remarks: reason || `Cancelled Delivery Challan ${challan.challanNumber}`
         }));
@@ -1764,6 +1945,7 @@ export const cancelDeliveryChallan = async (id, reason = '', user = {}) => {
         }
     }
 
+    clearDashboardCache();
     return challan;
 };
 

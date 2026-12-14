@@ -4,15 +4,15 @@ import { authenticate, requirePagePermission } from '../middleware/auth.middlewa
 
 const router = express.Router();
 
+// All profile routes require authentication
+router.use(authenticate);
+
 /**
  * [WEB] GET /api/profiles/documents/file/:filename
  * Serves uploaded profile document files (PDF/images).
  * Exclusively consumed by Web Application profile browser.
  */
-router.get('/documents/file/:filename', profileController.downloadDocumentFile);
-
-// All other profile routes require authentication
-router.use(authenticate);
+router.get('/documents/file/:filename', requirePagePermission('/profiles'), profileController.downloadDocumentFile);
 
 /**
  * [SHARED] Profile Directory Management Routes
@@ -24,12 +24,12 @@ router.use(authenticate);
 /**
  * [SHARED] GET /api/profiles - List profiles with role/type filtering
  */
-router.get('/', profileController.getProfiles);
+router.get('/', requirePagePermission('/profiles'), profileController.getProfiles);
 
 /**
  * [SHARED] GET /api/profiles/:id - Get profile details by ID
  */
-router.get('/:id', profileController.getProfileById);
+router.get('/:id', requirePagePermission('/profiles'), profileController.getProfileById);
 
 /**
  * [SHARED] POST /api/profiles - Create a new profile
@@ -50,7 +50,7 @@ router.delete('/:id', requirePagePermission('/profiles'), profileController.dele
  * [WEB] POST /api/profiles/:id/documents - Upload document attachments to profile
  * Exclusively used by Web profile manager UI.
  */
-router.post('/:id/documents', requirePagePermission('/profiles'), profileController.resolveProfileUploadDir, profileController.upload.single('file'), profileController.uploadDocument);
+router.post('/:id/documents', requirePagePermission('/profiles'), profileController.authorizeProfileDocumentAccess, profileController.resolveProfileUploadDir, profileController.upload.single('file'), profileController.uploadDocument);
 
 /**
  * [WEB] DELETE /api/profiles/:id/documents/:docId - Remove document attachment from profile

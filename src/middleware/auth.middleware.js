@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import { User } from '../models/user.model.js';
 import { Vendor } from '../models/vendor.model.js';
 import { GuestUser } from '../models/guestUser.model.js';
+import { AUTH_COOKIE_NAME, parseCookies } from '../utils/security.util.js';
 
 /**
  * [SHARED] Authentication & RBAC Middleware
@@ -22,15 +23,48 @@ const getGuestUser = (decoded = {}) => ({
     allowedPages: ['/qr-scanner']
 });
 
-const checkGuestExpired = async (user) => {
-    if (!user || user.role !== 'Guest' || !user.phone) return false;
+const checkGuestExpired = async (user, decodedTokenVersion = null) => {
+    if (!user || user.role !== 'Guest' || !user.phone) return true;
     try {
-        const guestDoc = await GuestUser.findOne({ phone: user.phone });
+        const guestDoc = await GuestUser.findOne({ phone: user.phone }).select('status expiresAt tokenVersion').lean();
         if (!guestDoc) return true;
         if (guestDoc.status === 'Expired' || guestDoc.status === 'Disabled') return true;
         if (new Date() >= new Date(guestDoc.expiresAt)) return true;
-    } catch (e) {}
-    return false;
+        if (decodedTokenVersion !== null && (decodedTokenVersion ?? 0) !== (guestDoc.tokenVersion ?? 0)) {
+            return true;
+        }
+        return false;
+    } catch {
+        // Fail closed on verification errors
+        return true;
+    }
+};
+
+const extractRequestToken = (req) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+        return authHeader.split(' ')[1];
+    }
+    const cookies = parseCookies(req.headers.cookie || '');
+    return cookies[AUTH_COOKIE_NAME] || null;
+};
+
+const isUnsafeCookieOnlyRequest = (req) => {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+        return false;
+    }
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+        return false;
+    }
+    const cookies = parseCookies(req.headers.cookie || '');
+    if (!cookies[AUTH_COOKIE_NAME]) {
+        return false;
+    }
+    // Cookie-authenticated mutating requests must prove non-simple CORS/custom header origin
+    const requestedWith = String(req.headers['x-requested-with'] || '').trim();
+    return requestedWith.length === 0;
 };
 
 const enforceSubuserHierarchy = async (user) => {
@@ -82,7 +116,12 @@ const enforceSubuserHierarchy = async (user) => {
         }
         user.canCreateUser = false;
     } catch (e) {
-        // Fallback safely
+        // Fail closed on subuser hierarchy lookup errors
+        user.allowedPages = [];
+        user.projects = [];
+        user.stores = [];
+        user.hasInspectionAccess = false;
+        user.canCreateUser = false;
     }
     return user;
 };
@@ -93,25 +132,34 @@ export const attachUser = async (req, res, next) => {
             return next();
         }
 
-        let token;
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-            token = authHeader.split(' ')[1];
+        if (isUnsafeCookieOnlyRequest(req)) {
+            return res.status(403).json({
+                success: false,
+                message: 'CSRF protection: X-Requested-With or Bearer token is required for state-changing requests.'
+            });
         }
 
+        const token = extractRequestToken(req);
+
         if (token) {
-            const decoded = jwt.verify(token, env.JWT_SECRET);
+            const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] });
             let user = null;
 
             if (decoded.role === 'Guest') {
-                user = getGuestUser(decoded);
+                const guestCandidate = getGuestUser(decoded);
+                if (!(await checkGuestExpired(guestCandidate, decoded.tv ?? 0))) {
+                    user = guestCandidate;
+                }
             } else if (mongoose.Types.ObjectId.isValid(decoded.id)) {
-                user = await User.findById(decoded.id)
+                const dbUser = await User.findById(decoded.id)
                     .populate('projects', 'name code location')
                     .populate('stores', 'name code siteName')
                     .select('-password');
-                if (user && user.role === 'Subuser') {
-                    await enforceSubuserHierarchy(user);
+                if (dbUser && dbUser.status !== 'Inactive' && dbUser.status !== 'Suspended' && (decoded.tv ?? 0) === (dbUser.tokenVersion ?? 0)) {
+                    user = dbUser;
+                    if (user.role === 'Subuser') {
+                        await enforceSubuserHierarchy(user);
+                    }
                 }
             }
 
@@ -120,7 +168,7 @@ export const attachUser = async (req, res, next) => {
                     .populate('projects', 'name code location')
                     .populate('stores', 'name code siteName')
                     .select('-password');
-                if (vendor) {
+                if (vendor && vendor.status !== 'Inactive' && vendor.status !== 'Suspended' && (decoded.tv ?? 0) === (vendor.tokenVersion ?? 0)) {
                     user = {
                         _id: vendor._id,
                         id: vendor._id.toString(),
@@ -160,7 +208,7 @@ export const authenticate = async (req, res, next) => {
                     });
                 }
                 const path = req.originalUrl.split('?')[0];
-                const allowed = ['/api/users/me', '/api/tools/lookup-validity', '/api/users/guest-login'];
+                const allowed = ['/api/users/me', '/api/tools/lookup-validity'];
                 const isAllowed = allowed.some(p => path === p || path.startsWith('/api/tools/lookup-validity'));
                 if (!isAllowed) {
                     return res.status(403).json({
@@ -172,15 +220,14 @@ export const authenticate = async (req, res, next) => {
             return next();
         }
 
-        let token;
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-            token = authHeader.split(' ')[1];
+        if (isUnsafeCookieOnlyRequest(req)) {
+            return res.status(403).json({
+                success: false,
+                message: 'CSRF protection: X-Requested-With or Bearer token is required for state-changing requests.'
+            });
         }
-        // Fallback: accept token from query param (needed for SSE/EventSource which can't set headers)
-        if (!token && req.query.token) {
-            token = req.query.token;
-        }
+
+        const token = extractRequestToken(req);
 
         if (!token) {
             return res.status(401).json({
@@ -196,18 +243,39 @@ export const authenticate = async (req, res, next) => {
             });
         }
 
-        const decoded = jwt.verify(token, env.JWT_SECRET);
+        const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] });
         let user = null;
 
         if (decoded.role === 'Guest') {
             user = getGuestUser(decoded);
+            if (await checkGuestExpired(user, decoded.tv ?? 0)) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Your guest account session is invalid or expired. Please log in again.'
+                });
+            }
         } else if (mongoose.Types.ObjectId.isValid(decoded.id)) {
-            user = await User.findById(decoded.id)
+            const dbUser = await User.findById(decoded.id)
                 .populate('projects', 'name code location')
                 .populate('stores', 'name code siteName')
                 .select('-password');
-            if (user && user.role === 'Subuser') {
-                await enforceSubuserHierarchy(user);
+            if (dbUser) {
+                if (dbUser.status === 'Inactive' || dbUser.status === 'Suspended') {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Your account is currently inactive. Please contact the administrator.'
+                    });
+                }
+                if ((decoded.tv ?? 0) !== (dbUser.tokenVersion ?? 0)) {
+                    return res.status(401).json({
+                        success: false,
+                        message: 'Session has been invalidated. Please log in again.'
+                    });
+                }
+                user = dbUser;
+                if (user.role === 'Subuser') {
+                    await enforceSubuserHierarchy(user);
+                }
             }
         }
 
@@ -217,6 +285,18 @@ export const authenticate = async (req, res, next) => {
                 .populate('stores', 'name code siteName')
                 .select('-password');
             if (vendor) {
+                if (vendor.status === 'Inactive' || vendor.status === 'Suspended') {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Vendor account is inactive. Please contact administrator.'
+                    });
+                }
+                if ((decoded.tv ?? 0) !== (vendor.tokenVersion ?? 0)) {
+                    return res.status(401).json({
+                        success: false,
+                        message: 'Vendor session has been invalidated. Please log in again.'
+                    });
+                }
                 user = {
                     _id: vendor._id,
                     id: vendor._id.toString(),
@@ -250,7 +330,7 @@ export const authenticate = async (req, res, next) => {
                 });
             }
             const path = req.originalUrl.split('?')[0];
-            const allowed = ['/api/users/me', '/api/tools/lookup-validity', '/api/users/guest-login'];
+            const allowed = ['/api/users/me', '/api/tools/lookup-validity'];
             const isAllowed = allowed.some(p => path === p || path.startsWith('/api/tools/lookup-validity'));
             if (!isAllowed) {
                 return res.status(403).json({
@@ -297,8 +377,7 @@ export const restrictGuestAccess = (req, res, next) => {
     if (req.user && req.user.role === 'Guest') {
         const allowedPaths = [
             '/api/users/me',
-            '/api/tools/lookup-validity',
-            '/api/users/guest-login'
+            '/api/tools/lookup-validity'
         ];
         const path = req.originalUrl.split('?')[0];
         const isAllowed = allowedPaths.some(p => path === p || path.startsWith('/api/tools/lookup-validity'));

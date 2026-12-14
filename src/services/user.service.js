@@ -1,4 +1,5 @@
 import { User } from '../models/user.model.js';
+import { safeObjectId, safeString, stripDangerousKeys } from '../utils/security.util.js';
 
 /**
  * [SHARED] User Service
@@ -85,18 +86,19 @@ const enforcePagePermissions = (data, existingRole = 'User', existingAllowedPage
 };
 
 const createUser = async (userData) => {
-    enforcePagePermissions(userData, userData.role || 'User');
-    if (!userData.user_id || !String(userData.user_id).trim()) {
+    const safeData = stripDangerousKeys(userData, ['documents']);
+    enforcePagePermissions(safeData, safeData.role || 'User');
+    if (!safeData.user_id || !String(safeData.user_id).trim()) {
         let generatedId = 'EMP-' + Math.floor(10000 + Math.random() * 90000);
         while (await User.findOne({ user_id: generatedId })) {
             generatedId = 'EMP-' + Math.floor(10000 + Math.random() * 90000);
         }
-        userData.user_id = generatedId;
+        safeData.user_id = generatedId;
     }
-    if (!userData.name || !String(userData.name).trim()) {
-        userData.name = (userData.email ? String(userData.email).split('@')[0] : 'User');
+    if (!safeData.name || !String(safeData.name).trim()) {
+        safeData.name = (safeData.email ? String(safeData.email).split('@')[0] : 'User');
     }
-    const user = new User(userData);
+    const user = new User(safeData);
     await user.save();
     return await User.findById(user._id)
         .populate('projects', 'name code location')
@@ -117,7 +119,7 @@ const createSubuser = async (subuserData, actor) => {
         throw new Error('User does not have permission to create subusers.');
     }
 
-    const data = { ...subuserData };
+    const data = stripDangerousKeys(subuserData, ['documents', 'role', 'parentUser', 'canCreateUser']);
     data.role = 'Subuser';
     data.parentUser = parentUser._id;
     data.canCreateUser = false; // Subusers can never create users
@@ -180,10 +182,11 @@ const getUsers = async (actor = null, query = {}) => {
         // Data isolation: non-admin users only see subusers created by them
         filter.parentUser = actor._id;
     } else {
+        const safeRole = safeString(query.role, '');
         if (query.type === 'internal' || query.type === 'organization') {
             filter.role = { $in: ['Admin', 'User'] };
-        } else if (query.role) {
-            filter.role = query.role;
+        } else if (safeRole) {
+            filter.role = safeRole;
         } else if (query.includeVendors === 'true') {
             // Keep all roles
         } else {
@@ -216,7 +219,9 @@ const getSubusers = async (actor) => {
 };
 
 const getUserById = async (id, actor = null) => {
-    const user = await User.findById(id)
+    const validId = safeObjectId(id);
+    if (!validId) return null;
+    const user = await User.findById(validId)
         .populate('projects', 'name code location')
         .populate('stores', 'name code siteName')
         .populate('parentUser', 'name email user_id')
@@ -224,11 +229,13 @@ const getUserById = async (id, actor = null) => {
 
     if (!user) return null;
 
-    // Enforce data isolation if actor is non-admin and viewing another user's subuser
-    if (actor && actor.role !== 'Admin' && user.role === 'Subuser') {
+    // Enforce data isolation for non-admin actors: allow viewing only self or owned Subusers
+    if (actor && actor.role !== 'Admin') {
+        const isSelf = String(user._id) === String(actor._id);
         const parentId = user.parentUser?._id || user.parentUser;
-        if (String(parentId) !== String(actor._id) && String(user._id) !== String(actor._id)) {
-            throw new Error('Access denied. You do not have permission to view this subuser.');
+        const isOwnedSubuser = user.role === 'Subuser' && parentId && String(parentId) === String(actor._id);
+        if (!isSelf && !isOwnedSubuser) {
+            throw new Error('Access denied. You do not have permission to view this user profile.');
         }
     }
 
@@ -243,12 +250,23 @@ const getUserByEmail = async (email) => {
 };
 
 const updateUser = async (id, updateData, actor = null) => {
-    const data = { ...updateData };
+    const validId = safeObjectId(id);
+    if (!validId) return null;
+    const extraDisallowed = ['documents'];
+    if (actor && actor.role !== 'Admin') {
+        extraDisallowed.push('parentUser');
+    }
+    const data = stripDangerousKeys(updateData, extraDisallowed);
     if (data.password && data.password.trim() === '') {
         delete data.password;
     }
-    const user = await User.findById(id);
+    const user = await User.findById(validId);
     if (!user) return null;
+
+    // Immediately invalidate active JWTs if the account is deactivated or password is changed
+    if (data.status === 'Inactive' || data.status === 'Suspended' || data.password) {
+        data.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    }
 
     // Enforce data isolation if editing a subuser
     if (user.role === 'Subuser') {
@@ -346,7 +364,9 @@ const updateUser = async (id, updateData, actor = null) => {
 };
 
 const deleteUser = async (id, actor = null) => {
-    const user = await User.findById(id);
+    const validId = safeObjectId(id);
+    if (!validId) return null;
+    const user = await User.findById(validId);
     if (!user) return null;
 
     if (actor && actor.role !== 'Admin') {
@@ -359,9 +379,9 @@ const deleteUser = async (id, actor = null) => {
     }
 
     // If deleting a parent user, cascade delete child subusers
-    await User.deleteMany({ parentUser: id });
+    await User.deleteMany({ parentUser: validId });
 
-    return await User.findByIdAndDelete(id);
+    return await User.findByIdAndDelete(validId);
 };
 
 const addDocument = async (userId, docData, actor = null) => {
