@@ -1,5 +1,5 @@
 import { User } from '../models/user.model.js';
-import { safeObjectId, safeString, stripDangerousKeys } from '../utils/security.util.js';
+import { safeObjectId, safeString, stripDangerousKeys, validateCorporateEmail } from '../utils/security.util.js';
 
 /**
  * [SHARED] User Service
@@ -87,6 +87,13 @@ const enforcePagePermissions = (data, existingRole = 'User', existingAllowedPage
 
 const createUser = async (userData) => {
     const safeData = stripDangerousKeys(userData, ['documents']);
+    const emailCheck = validateCorporateEmail(safeData.email);
+    if (!emailCheck.isValid) {
+        const err = new Error(emailCheck.error);
+        err.status = 400;
+        throw err;
+    }
+    safeData.email = emailCheck.email;
     enforcePagePermissions(safeData, safeData.role || 'User');
     if (!safeData.user_id || !String(safeData.user_id).trim()) {
         let generatedId = 'EMP-' + Math.floor(10000 + Math.random() * 90000);
@@ -120,6 +127,13 @@ const createSubuser = async (subuserData, actor) => {
     }
 
     const data = stripDangerousKeys(subuserData, ['documents', 'role', 'parentUser', 'canCreateUser']);
+    const emailCheck = validateCorporateEmail(data.email);
+    if (!emailCheck.isValid) {
+        const err = new Error(emailCheck.error);
+        err.status = 400;
+        throw err;
+    }
+    data.email = emailCheck.email;
     data.role = 'Subuser';
     data.parentUser = parentUser._id;
     data.canCreateUser = false; // Subusers can never create users
@@ -262,6 +276,25 @@ const updateUser = async (id, updateData, actor = null) => {
     }
     const user = await User.findById(validId);
     if (!user) return null;
+
+    if (data.email !== undefined) {
+        const emailCheck = validateCorporateEmail(data.email);
+        if (!emailCheck.isValid) {
+            const err = new Error(emailCheck.error);
+            err.status = 400;
+            throw err;
+        }
+        data.email = emailCheck.email;
+
+        if (data.email !== (user.email || '').toLowerCase()) {
+            const existingEmailUser = await User.findOne({ email: data.email, _id: { $ne: user._id } }).select('_id').lean();
+            if (existingEmailUser) {
+                const err = new Error('Email already registered');
+                err.status = 400;
+                throw err;
+            }
+        }
+    }
 
     // Immediately invalidate active JWTs if the account is deactivated or password is changed
     if (data.status === 'Inactive' || data.status === 'Suspended' || data.password) {

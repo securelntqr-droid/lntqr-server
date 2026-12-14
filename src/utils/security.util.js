@@ -194,3 +194,43 @@ export function timingSafeEqualHex(a, b) {
     if (!strA || strA.length !== strB.length) return false;
     return crypto.timingSafeEqual(Buffer.from(strA, 'utf8'), Buffer.from(strB, 'utf8'));
 }
+
+export const STRICT_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/;
+
+/**
+ * Returns the list of allowed corporate email domains configured via ALLOWED_EMAIL_DOMAINS.
+ */
+export function getAllowedEmailDomains() {
+    const parsed = String(env.ALLOWED_EMAIL_DOMAINS || 'lntecc.com')
+        .split(',')
+        .map((domain) => domain.trim().toLowerCase())
+        .filter(Boolean);
+    return parsed.length > 0 ? parsed : ['lntecc.com'];
+}
+
+/**
+ * Validates email syntax and restricts addresses to configured corporate email domains (default: @lntecc.com).
+ */
+export function validateCorporateEmail(rawEmail) {
+    const normalized = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+    if (!normalized || !STRICT_EMAIL_REGEX.test(normalized)) {
+        return {
+            isValid: false,
+            email: normalized,
+            error: "Email address must contain '@' and '.' (e.g. name@lntecc.com)."
+        };
+    }
+
+    const domain = normalized.split('@')[1];
+    const allowedDomains = getAllowedEmailDomains();
+    if (!allowedDomains.includes(domain)) {
+        const domainDisplay = allowedDomains.map((d) => `@${d}`).join(', ');
+        return {
+            isValid: false,
+            email: normalized,
+            error: `Only ${domainDisplay} email addresses are allowed.`
+        };
+    }
+
+    return { isValid: true, email: normalized };
+}

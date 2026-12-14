@@ -10,7 +10,7 @@ import { realtimeService } from '../services/socket.service.js';
 import { Vendor } from '../models/vendor.model.js';
 import { GuestUser } from '../models/guestUser.model.js';
 import { parseUserAgent } from '../utils/deviceInfo.js';
-import { AUTH_COOKIE_NAME, clearAuthCookie, parseCookies, resolveSafeUploadPath, setAuthCookie } from '../utils/security.util.js';
+import { AUTH_COOKIE_NAME, clearAuthCookie, parseCookies, resolveSafeUploadPath, setAuthCookie, validateCorporateEmail } from '../utils/security.util.js';
 import mongoose from 'mongoose';
 import otpService from '../services/otp.service.js';
 import multer from 'multer';
@@ -93,14 +93,15 @@ const generateUserToken = (user) => {
  */
 const createUser = async (req, res, next) => {
     try {
-        const cleanEmail = (req.body.email || '').trim().toLowerCase();
-        const strictEmailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/i;
-        if (!cleanEmail || !strictEmailRegex.test(cleanEmail)) {
+        const emailCheck = validateCorporateEmail(req.body.email);
+        if (!emailCheck.isValid) {
             return res.status(400).json({
                 success: false,
-                message: "Email address must contain '@' and '.' (e.g. name@domain.com)."
+                message: emailCheck.error
             });
         }
+        const cleanEmail = emailCheck.email;
+        req.body.email = cleanEmail;
         const existingEmail = await userService.getUserByEmail(cleanEmail);
         if (existingEmail) {
             return res.status(400).json({ success: false, message: 'Email already registered' });
@@ -210,14 +211,15 @@ const createSubuser = async (req, res, next) => {
         if (req.user.role !== 'Admin' && !req.user.canCreateUser) {
             return res.status(403).json({ success: false, message: 'Access denied. You do not have permission to create subusers.' });
         }
-        const cleanEmail = (req.body.email || '').trim().toLowerCase();
-        const strictEmailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/i;
-        if (!cleanEmail || !strictEmailRegex.test(cleanEmail)) {
+        const emailCheck = validateCorporateEmail(req.body.email);
+        if (!emailCheck.isValid) {
             return res.status(400).json({
                 success: false,
-                message: "Email address must contain '@' and '.' (e.g. name@domain.com)."
+                message: emailCheck.error
             });
         }
+        const cleanEmail = emailCheck.email;
+        req.body.email = cleanEmail;
         const existingEmail = await userService.getUserByEmail(cleanEmail);
         if (existingEmail) {
             return res.status(400).json({ success: false, message: 'Email already registered' });

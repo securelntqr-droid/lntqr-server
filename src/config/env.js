@@ -77,6 +77,7 @@ export const env = {
     NODE_ENV: nodeEnv,
     JWT_SECRET: validateJwtSecret(process.env.JWT_SECRET, nodeEnv),
     CORS_ORIGINS: process.env.CORS_ORIGINS || '',
+    ALLOWED_EMAIL_DOMAINS: process.env.ALLOWED_EMAIL_DOMAINS || 'lntecc.com',
     ALLOW_DEV_OTP: process.env.ALLOW_DEV_OTP === 'true',
     SMTP_HOST: process.env.SMTP_HOST || '',
     SMTP_PORT: parseInt(process.env.SMTP_PORT || '587', 10),

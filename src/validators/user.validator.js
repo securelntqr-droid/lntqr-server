@@ -1,9 +1,18 @@
 import { z } from 'zod';
+import { validateCorporateEmail } from '../utils/security.util.js';
 
 const strictEmailSchema = z.string({ required_error: "Email address is required" })
     .trim()
     .min(1, "Email address is required")
-    .regex(/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/i, "Email address must contain '@' and '.' (e.g. name@domain.com)");
+    .superRefine((val, ctx) => {
+        const check = validateCorporateEmail(val);
+        if (!check.isValid) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: check.error
+            });
+        }
+    });
 
 const createUser = z.object({
     body: z.object({

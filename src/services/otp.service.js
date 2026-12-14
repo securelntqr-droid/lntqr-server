@@ -11,7 +11,7 @@ import { LoginLog } from '../models/loginLog.model.js';
 import { sendOtpEmail } from './mail.service.js';
 import { sendGuestSmsOtp, normalizeIndianPhoneNumber } from './sms.service.js';
 import { parseUserAgent } from '../utils/deviceInfo.js';
-import { hashOtpCode, timingSafeEqualHex } from '../utils/security.util.js';
+import { hashOtpCode, timingSafeEqualHex, validateCorporateEmail } from '../utils/security.util.js';
 
 const RESEND_COOLDOWN_SECONDS = 60;
 const OTP_EXPIRY_MINUTES = 5;
@@ -84,14 +84,13 @@ export const findAccountByEmail = async (email, { populate = true } = {}) => {
  * Enforces user existence, account active status, resend cooldown, and single-use invalidation.
  */
 export const requestOtp = async (email, reqMeta = {}) => {
-    const normalizedEmail = (email || '').trim().toLowerCase();
-
-    const strictEmailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/i;
-    if (!normalizedEmail || !strictEmailRegex.test(normalizedEmail)) {
-        const error = new Error("Email address must contain '@' and '.' (e.g. name@domain.com).");
+    const emailCheck = validateCorporateEmail(email);
+    if (!emailCheck.isValid) {
+        const error = new Error(emailCheck.error);
         error.status = 400;
         throw error;
     }
+    const normalizedEmail = emailCheck.email;
 
     // Check if account exists (lightweight query without heavy population)
     const accountInfo = await findAccountByEmail(normalizedEmail, { populate: false });
@@ -199,6 +198,13 @@ export const verifyOtp = async (email, otpCode, reqMeta = {}) => {
 
     if (!normalizedEmail || !cleanOtp) {
         const error = new Error('Email and 6-digit verification code are required.');
+        error.status = 400;
+        throw error;
+    }
+
+    const emailCheck = validateCorporateEmail(normalizedEmail);
+    if (!emailCheck.isValid) {
+        const error = new Error(emailCheck.error);
         error.status = 400;
         throw error;
     }
